@@ -165,6 +165,89 @@ data:
 	})
 }
 
+func TestKustomizationReconciler_PruneAfterPartialApply(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	id := "partial-" + randStringRunes(5)
+	createdNamespace := id + "-created"
+	g.Expect(createNamespace(id)).To(Succeed())
+
+	anchor := func(value string) testserver.File {
+		return testserver.File{Name: "anchor.yaml", Body: fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: anchor
+  namespace: %s
+immutable: true
+data:
+  value: %s
+`, id, value)}
+	}
+	repositoryKey := types.NamespacedName{Name: id, Namespace: id}
+	publish := func(revision string, files ...testserver.File) {
+		t.Helper()
+		artifact, err := testServer.ArtifactFromFiles(files)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(applyGitRepository(repositoryKey, artifact, revision)).To(Succeed())
+	}
+	publish("v1.0.0", anchor("original"))
+
+	kustomization := &kustomizev1.Kustomization{
+		Name: id, Namespace: id,
+		Spec: kustomizev1.KustomizationSpec{
+			Interval: metav1.Duration{Duration: reconciliationInterval},
+			Path:     "./",
+			SourceRef: kustomizev1.CrossNamespaceSourceReference{
+				Kind: sourcev1.GitRepositoryKind, Name: repositoryKey.Name,
+			},
+			Prune: true,
+		},
+	}
+	g.Expect(k8sClient.Create(ctx, kustomization)).To(Succeed())
+	key := client.ObjectKeyFromObject(kustomization)
+	result := &kustomizev1.Kustomization{}
+	waitForRevision := func(revision string) {
+		t.Helper()
+		g.Eventually(func() bool {
+			if err := k8sClient.Get(ctx, key, result); err != nil {
+				return false
+			}
+			return result.Status.LastAppliedRevision == revision
+		}, timeout, time.Second).Should(BeTrue())
+	}
+	waitForRevision("v1.0.0")
+	g.Expect(result.Status.Inventory.Entries).To(HaveLen(1))
+	previous := result.Status.Inventory.Entries[0]
+
+	// The namespace stage can succeed before the ConfigMap update is rejected.
+	publish("v2.0.0", anchor("changed"), testserver.File{
+		Name: "namespace.yaml",
+		Body: fmt.Sprintf("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n", createdNamespace),
+	})
+	g.Eventually(func() bool {
+		if err := k8sClient.Get(ctx, key, result); err != nil {
+			return false
+		}
+		ready := apimeta.FindStatusCondition(result.Status.Conditions, meta.ReadyCondition)
+		return ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == meta.ReconciliationFailedReason
+	}, timeout, time.Second).Should(BeTrue())
+	namespaceKey := types.NamespacedName{Name: createdNamespace}
+	g.Expect(k8sClient.Get(ctx, namespaceKey, &corev1.Namespace{})).To(Succeed())
+	g.Expect(result.Status.LastAppliedRevision).To(Equal("v1.0.0"))
+	g.Expect(result.Status.Inventory.Entries).To(ContainElement(previous))
+	g.Expect(result.Status.Inventory.Entries).To(HaveLen(2))
+
+	publish("v3.0.0", anchor("original"))
+	waitForRevision("v3.0.0")
+	g.Expect(result.Status.Inventory.Entries).To(ConsistOf(previous))
+	g.Eventually(func() bool {
+		ns := &corev1.Namespace{}
+		err := k8sClient.Get(ctx, namespaceKey, ns)
+		// envtest has no namespace controller to finish an accepted deletion.
+		return apierrors.IsNotFound(err) || (err == nil && ns.DeletionTimestamp != nil)
+	}, timeout, time.Second).Should(BeTrue())
+}
+
 func TestKustomizationReconciler_PruneFailedInventoryRetry(t *testing.T) {
 	g := NewWithT(t)
 	id := "gc-" + randStringRunes(5)

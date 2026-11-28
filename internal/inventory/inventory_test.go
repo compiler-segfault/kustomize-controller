@@ -94,6 +94,29 @@ func Test_Inventory(t *testing.T) {
 	})
 }
 
+func TestMergeCreated(t *testing.T) {
+	g := NewWithT(t)
+	previous, err := readManifest("testdata/inventory1.yaml")
+	g.Expect(err).NotTo(HaveOccurred())
+	inv := New()
+	g.Expect(AddChangeSet(inv, previous)).To(Succeed())
+
+	partial, err := readManifest("testdata/inventory2.yaml")
+	g.Expect(err).NotTo(HaveOccurred())
+	expected := New()
+	g.Expect(AddChangeSet(expected, partial)).To(Succeed())
+	skipped := partial.Entries[0]
+	skipped.ObjMetadata.Name = "skipped"
+	skipped.Action = ssa.SkippedAction
+	partial.Add(skipped)
+
+	g.Expect(MergeCreated(inv, partial)).To(BeTrue())
+	g.Expect(inv.Entries).To(ConsistOf(expected.Entries))
+	g.Expect(MergeCreated(inv, partial)).To(BeFalse())
+	g.Expect(MergeCreated(inv, nil)).To(BeFalse())
+	g.Expect(inv.Entries).To(ConsistOf(expected.Entries))
+}
+
 func readManifest(manifest string) (*ssa.ChangeSet, error) {
 	data, err := os.ReadFile(manifest)
 	if err != nil {

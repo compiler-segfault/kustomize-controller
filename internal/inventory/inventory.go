@@ -51,6 +51,35 @@ func AddChangeSet(inv *kustomizev1.ResourceInventory, set *ssa.ChangeSet) error 
 	return nil
 }
 
+// MergeCreated records confirmed creations after a partial apply.
+// It leaves entries from the previous inventory intact.
+func MergeCreated(inv *kustomizev1.ResourceInventory, set *ssa.ChangeSet) bool {
+	if set == nil || len(set.Entries) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(inv.Entries))
+	for _, entry := range inv.Entries {
+		seen[entry.ID] = true
+	}
+	added := false
+	for _, entry := range set.Entries {
+		if entry.Action != ssa.CreatedAction {
+			continue
+		}
+		id := entry.ObjMetadata.String()
+		if seen[id] {
+			continue
+		}
+		inv.Entries = append(inv.Entries, kustomizev1.ResourceRef{
+			ID:      id,
+			Version: entry.GroupVersion,
+		})
+		seen[id] = true
+		added = true
+	}
+	return added
+}
+
 // Merge appends the given objects to the inventory unless they already exist.
 // Used to re-track resources whose prune was rejected by the apiserver
 // (e.g. by an admission webhook) so that subsequent reconciles retry the

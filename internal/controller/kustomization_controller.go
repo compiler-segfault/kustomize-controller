@@ -508,6 +508,11 @@ func (r *KustomizationReconciler) reconcile(
 	// Validate and apply resources in stages.
 	drifted, changeSet, err := r.apply(ctx, resourceManager, obj, src, revision, originRevision, objects)
 	if err != nil {
+		// Track resources created before the failure so later pruning can find them.
+		// Keep the previous inventory and do not advance the applied revision.
+		if inventory.MergeCreated(oldInventory, changeSet) {
+			obj.Status.Inventory = oldInventory
+		}
 		err = maskSecretValues(err, substituteVars)
 		obj.Status.History.Upsert(checksum, time.Now(), time.Since(reconcileStart), meta.ReconciliationFailedReason, historyMeta)
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ReconciliationFailedReason, "%s", err)
@@ -1075,9 +1080,9 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 			}
 		}
 
-		// include the change log in the error message in case af a partial apply
+		// Include the earlier changes in the error message after a partial apply.
 		if err != nil {
-			return false, nil, fmt.Errorf("%w\n%s", err, changeSetLog.String())
+			return false, resultSet, fmt.Errorf("%w\n%s", err, changeSetLog.String())
 		}
 
 		// log all applied objects
